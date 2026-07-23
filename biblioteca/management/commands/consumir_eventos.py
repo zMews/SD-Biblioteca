@@ -1,12 +1,12 @@
 import json
 import logging
 import os
-from datetime import datetime, timezone
 from uuid import uuid4
 
 import paho.mqtt.client as mqtt
 from django.core.management.base import BaseCommand
 from django.db import close_old_connections, transaction
+from django.utils import timezone
 
 from biblioteca.models import Emprestimo, Livro
 
@@ -14,14 +14,15 @@ from biblioteca.models import Emprestimo, Livro
 MQTT_HOST = os.getenv("MQTT_HOST", "localhost")
 MQTT_PORT = int(os.getenv("MQTT_PORT", "1883"))
 
-TOPICO_SOLICITACOES = "biblioteca/emprestimos/solicitados"
+TOPICO_EMPRESTIMOS = "biblioteca/emprestimos/solicitados"
+TOPICO_DEVOLUCOES = "biblioteca/emprestimos/devolucoes/solicitadas"
 TOPICO_RESULTADOS = "biblioteca/emprestimos/resultados"
 
 logger = logging.getLogger("biblioteca.consumidor")
 
 
 class Command(BaseCommand):
-    help = "Consome e processa solicitações de empréstimos recebidas via MQTT."
+    help = "Consome e processa eventos de empréstimos e devoluções via MQTT."
 
     def handle(self, *args, **options):
         cliente = mqtt.Client(
@@ -66,22 +67,25 @@ class Command(BaseCommand):
         reason_code,
         properties,
     ):
-        if reason_code == 0:
-            cliente.subscribe(
-                TOPICO_SOLICITACOES,
-                qos=1,
-            )
-
-            self.stdout.write(
-                self.style.SUCCESS(
-                    f"Conectado e inscrito em: {TOPICO_SOLICITACOES}"
-                )
-            )
-        else:
+        if reason_code != 0:
             logger.error(
                 "Falha ao conectar ao MQTT. Código: %s",
                 reason_code,
             )
+            return
+
+        cliente.subscribe(
+            [
+                (TOPICO_EMPRESTIMOS, 1),
+                (TOPICO_DEVOLUCOES, 1),
+            ]
+        )
+
+        self.stdout.write(
+            self.style.SUCCESS(
+                "Consumidor conectado aos tópicos de empréstimos e devoluções."
+            )
+        )
 
     def ao_desconectar(
         self,
@@ -112,7 +116,7 @@ class Command(BaseCommand):
 
             if not isinstance(dados, dict):
                 raise ValueError(
-                    "O evento recebido não possui um campo 'dados' válido."
+                    "O evento não possui um campo 'dados' válido."
                 )
 
             emprestimo_id = dados.get("emprestimo_id")
@@ -122,14 +126,24 @@ class Command(BaseCommand):
                     "O evento não possui o campo 'emprestimo_id'."
                 )
 
-            resultado = self.processar_emprestimo(
-                emprestimo_id=emprestimo_id,
-            )
+            if mensagem.topic == TOPICO_EMPRESTIMOS:
+                tipo_evento = "emprestimo"
+                resultado = self.processar_emprestimo(emprestimo_id)
+
+            elif mensagem.topic == TOPICO_DEVOLUCOES:
+                tipo_evento = "devolucao"
+                resultado = self.processar_devolucao(emprestimo_id)
+
+            else:
+                raise ValueError(
+                    f"Tópico MQTT não reconhecido: {mensagem.topic}"
+                )
 
             resposta = {
                 "evento_id": str(uuid4()),
                 "evento_origem_id": evento.get("evento_id"),
-                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "tipo": tipo_evento,
+                "timestamp": timezone.now().isoformat(),
                 "dados": resultado,
             }
 
@@ -148,12 +162,14 @@ class Command(BaseCommand):
                     "Falha ao publicar resultado. Código: %s",
                     publicacao.rc,
                 )
-            else:
-                logger.info(
-                    "Empréstimo processado | id=%s | status=%s",
-                    emprestimo_id,
-                    resultado["status"],
-                )
+                return
+
+            logger.info(
+                "Evento processado | tipo=%s | empréstimo=%s | status=%s",
+                tipo_evento,
+                emprestimo_id,
+                resultado["status"],
+            )
 
         except UnicodeDecodeError:
             logger.exception("A mensagem MQTT não está em UTF-8.")
@@ -161,8 +177,11 @@ class Command(BaseCommand):
         except json.JSONDecodeError:
             logger.exception("A mensagem MQTT não contém um JSON válido.")
 
-        except (ValueError, Emprestimo.DoesNotExist):
-            logger.exception("Evento de empréstimo inválido.")
+        except ValueError:
+            logger.exception("Evento MQTT inválido.")
+
+        except Emprestimo.DoesNotExist:
+            logger.exception("O empréstimo informado não existe.")
 
         except Exception:
             logger.exception(
@@ -195,8 +214,6 @@ class Command(BaseCommand):
             .get(id=emprestimo.livro_id)
         )
 
-        agora = datetime.now(timezone.utc)
-
         if livro.quantidade_disponivel > 0:
             livro.quantidade_disponivel -= 1
             livro.save(
@@ -207,7 +224,7 @@ class Command(BaseCommand):
             )
 
             emprestimo.status = Emprestimo.Status.ATIVO
-            emprestimo.emprestado_em = agora
+            emprestimo.emprestado_em = timezone.now()
             emprestimo.save(
                 update_fields=[
                     "status",
@@ -224,9 +241,7 @@ class Command(BaseCommand):
             }
 
         emprestimo.status = Emprestimo.Status.RECUSADO
-        emprestimo.save(
-            update_fields=["status"]
-        )
+        emprestimo.save(update_fields=["status"])
 
         return {
             "emprestimo_id": emprestimo.id,
@@ -234,4 +249,63 @@ class Command(BaseCommand):
             "usuario_id": emprestimo.usuario_id,
             "status": emprestimo.status,
             "mensagem": "Empréstimo recusado: livro indisponível.",
+        }
+
+    @staticmethod
+    @transaction.atomic
+    def processar_devolucao(emprestimo_id: int) -> dict:
+        emprestimo = (
+            Emprestimo.objects
+            .select_for_update()
+            .select_related("livro", "usuario")
+            .get(id=emprestimo_id)
+        )
+
+        if emprestimo.status == Emprestimo.Status.DEVOLVIDO:
+            return {
+                "emprestimo_id": emprestimo.id,
+                "status": emprestimo.status,
+                "mensagem": "O empréstimo já foi devolvido.",
+            }
+
+        if emprestimo.status != Emprestimo.Status.ATIVO:
+            return {
+                "emprestimo_id": emprestimo.id,
+                "status": emprestimo.status,
+                "mensagem": "Somente empréstimos ativos podem ser devolvidos.",
+            }
+
+        livro = (
+            Livro.objects
+            .select_for_update()
+            .get(id=emprestimo.livro_id)
+        )
+
+        livro.quantidade_disponivel += 1
+
+        if livro.quantidade_disponivel > livro.quantidade_total:
+            livro.quantidade_disponivel = livro.quantidade_total
+
+        livro.save(
+            update_fields=[
+                "quantidade_disponivel",
+                "atualizado_em",
+            ]
+        )
+
+        emprestimo.status = Emprestimo.Status.DEVOLVIDO
+        emprestimo.devolvido_em = timezone.now()
+        emprestimo.save(
+            update_fields=[
+                "status",
+                "devolvido_em",
+            ]
+        )
+
+        return {
+            "emprestimo_id": emprestimo.id,
+            "livro_id": livro.id,
+            "usuario_id": emprestimo.usuario_id,
+            "status": emprestimo.status,
+            "mensagem": "Livro devolvido com sucesso.",
         }

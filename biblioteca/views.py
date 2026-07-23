@@ -1,7 +1,8 @@
-from django.db import transaction
 from rest_framework import status, viewsets
-from rest_framework.exceptions import APIException
+from rest_framework.decorators import action
+from rest_framework.exceptions import APIException, PermissionDenied
 from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
 
 from .models import Emprestimo, Livro
 from .mqtt_service import ErroPublicacaoMQTT, publicar_evento
@@ -35,7 +36,6 @@ class EmprestimoViewSet(viewsets.ModelViewSet):
 
         return queryset.filter(usuario=self.request.user)
 
-    @transaction.atomic
     def perform_create(self, serializer):
         emprestimo = serializer.save(
             usuario=self.request.user,
@@ -56,4 +56,54 @@ class EmprestimoViewSet(viewsets.ModelViewSet):
             )
 
         except ErroPublicacaoMQTT as erro:
+            emprestimo.delete()
             raise ServicoMQTTIndisponivel() from erro
+
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="devolver",
+    )
+    def devolver(self, request, pk=None):
+        emprestimo = self.get_object()
+
+        if (
+            not request.user.is_staff
+            and emprestimo.usuario_id != request.user.id
+        ):
+            raise PermissionDenied(
+                "Você não pode devolver o empréstimo de outro usuário."
+            )
+
+        if emprestimo.status != Emprestimo.Status.ATIVO:
+            return Response(
+                {
+                    "detail": (
+                        "Somente empréstimos ativos podem ser devolvidos."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            evento = publicar_evento(
+                topico="biblioteca/emprestimos/devolucoes/solicitadas",
+                dados={
+                    "emprestimo_id": emprestimo.id,
+                    "usuario_id": emprestimo.usuario_id,
+                    "livro_id": emprestimo.livro_id,
+                    "status_atual": emprestimo.status,
+                },
+            )
+
+        except ErroPublicacaoMQTT as erro:
+            raise ServicoMQTTIndisponivel() from erro
+
+        return Response(
+            {
+                "mensagem": "Solicitação de devolução enviada.",
+                "emprestimo_id": emprestimo.id,
+                "evento_id": evento["evento_id"],
+            },
+            status=status.HTTP_202_ACCEPTED,
+        )

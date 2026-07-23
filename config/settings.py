@@ -59,6 +59,9 @@ SPECTACULAR_SETTINGS = {
     "TITLE": "API da Biblioteca",
     "DESCRIPTION": "Sistema de biblioteca baseado em eventos com MQTT.",
     "VERSION": "1.0.0",
+    "SWAGGER_UI_SETTINGS": {
+        "persistAuthorization": True,
+    },
 }
 
 MIDDLEWARE = [

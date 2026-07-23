@@ -1,0 +1,59 @@
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2
+    container_name: biblioteca-mosquitto
+    restart: unless-stopped
+
+    ports:
+      - "1883:1883"
+
+    volumes:
+      - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - mosquitto_data:/mosquitto/data
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    container_name: biblioteca-api
+    restart: unless-stopped
+
+    command: python manage.py runserver 0.0.0.0:8000
+
+    ports:
+      - "8000:8000"
+
+    environment:
+      MQTT_HOST: mosquitto
+      MQTT_PORT: 1883
+      MQTT_TIMEOUT: 5
+
+    volumes:
+      - .:/app
+
+    depends_on:
+      - mosquitto
+
+  consumidor:
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    container_name: biblioteca-consumidor
+    restart: on-failure
+
+    command: python manage.py consumir_eventos
+
+    environment:
+      MQTT_HOST: mosquitto
+      MQTT_PORT: 1883
+
+    volumes:
+      - .:/app
+
+    depends_on:
+      - mosquitto
+
+volumes:
+  mosquitto_data:
